@@ -1,10 +1,14 @@
 package rest
 
 import (
+	"errors"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	"github.com/gofiber/fiber/v2"
 )
@@ -21,6 +25,9 @@ func InitRestDevice(app fiber.Router, service device.IDeviceUsecase) Device {
 
 	app.Get("/devices/:device_id", rest.GetDevice)
 	app.Delete("/devices/:device_id", rest.RemoveDevice)
+	// Webhook configuration writes are reachable only behind the global basic
+	// auth middleware in cmd/rest.go, like every other device route here.
+	app.Put("/devices/:device_id/webhook", rest.UpdateDeviceWebhook)
 
 	app.Get("/devices/:device_id/login", rest.LoginDevice)
 	app.Post("/devices/:device_id/login/code", rest.LoginDeviceWithCode)
@@ -104,6 +111,185 @@ func (handler *Device) AddDevice(c *fiber.Ctx) error {
 		Status:  200,
 		Code:    "SUCCESS",
 		Message: "Device added",
+		Results: result,
+	})
+}
+
+// webhookEventNamePattern bounds accepted webhook event names to the dot/dash/
+// underscore identifiers the forwarder understands.
+var webhookEventNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// normalizeWebhookEvents trims, validates and de-duplicates the requested event
+// list while preserving first-seen order.
+func normalizeWebhookEvents(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, errors.New("events must be a non-empty list of event names")
+	}
+	seen := make(map[string]struct{}, len(raw))
+	events := make([]string, 0, len(raw))
+	for _, candidate := range raw {
+		event := strings.TrimSpace(candidate)
+		if event == "" {
+			continue
+		}
+		if !webhookEventNamePattern.MatchString(event) {
+			return nil, errors.New("events must contain only letters, digits, '.', '_' or '-'")
+		}
+		key := strings.ToLower(event)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		events = append(events, event)
+	}
+	if len(events) == 0 {
+		return nil, errors.New("events must be a non-empty list of event names")
+	}
+	return events, nil
+}
+
+func webhookConfigErrorResponse(c *fiber.Ctx, err error) error {
+	status := fiber.StatusInternalServerError
+	code := "DEVICE_WEBHOOK_ERROR"
+	if errors.Is(err, pkgError.ErrDeviceNotFound) {
+		status = fiber.StatusNotFound
+		code = "DEVICE_NOT_FOUND"
+	}
+	return c.Status(status).JSON(utils.ResponseData{
+		Status:  status,
+		Code:    code,
+		Message: err.Error(),
+		Results: nil,
+	})
+}
+
+// UpdateDeviceWebhook replaces the per-device webhook configuration.
+//
+// Body: {"url": string, "events": [string], "secret": string?,
+// "insecure_skip_verify": bool?}. A missing/empty secret clears the per-device
+// override, so signing falls back to the WHATSAPP_WEBHOOK_SECRET env value.
+// The response never carries the secret, only its sha10.
+func (handler *Device) UpdateDeviceWebhook(c *fiber.Ctx) error {
+	deviceID := strings.TrimSpace(c.Params("device_id"))
+	if deviceID == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
+			Status:  fiber.StatusBadRequest,
+			Code:    "BAD_REQUEST",
+			Message: "device_id is required",
+			Results: nil,
+		})
+	}
+
+	var req struct {
+		URL                string   `json:"url"`
+		Events             []string `json:"events"`
+		Secret             *string  `json:"secret"`
+		InsecureSkipVerify *bool    `json:"insecure_skip_verify"`
+	}
+	if err := c.BodyParser(&req); err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
+			Status:  fiber.StatusBadRequest,
+			Code:    "BAD_REQUEST",
+			Message: "Invalid request body",
+			Results: nil,
+		})
+	}
+
+	webhookURL := strings.TrimSpace(req.URL)
+	if webhookURL == "" {
+		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
+			Status:  fiber.StatusBadRequest,
+			Code:    "BAD_REQUEST",
+			Message: "url is required",
+			Results: nil,
+		})
+	}
+	parsedURL, err := url.Parse(webhookURL)
+	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
+			Status:  fiber.StatusBadRequest,
+			Code:    "BAD_REQUEST",
+			Message: "url must be an absolute http(s) URL",
+			Results: nil,
+		})
+	}
+
+	events, err := normalizeWebhookEvents(req.Events)
+	if err != nil {
+		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
+			Status:  fiber.StatusBadRequest,
+			Code:    "BAD_REQUEST",
+			Message: err.Error(),
+			Results: nil,
+		})
+	}
+
+	if _, err := handler.Service.GetDevice(c.UserContext(), deviceID); err != nil {
+		return webhookConfigErrorResponse(c, err)
+	}
+
+	// Omitting the secret or sending "" clears the per-device override.
+	secret := ""
+	if req.Secret != nil {
+		secret = *req.Secret
+	}
+	insecureSkipVerify := false
+	if req.InsecureSkipVerify != nil {
+		insecureSkipVerify = *req.InsecureSkipVerify
+	} else if current, err := handler.Service.GetDeviceWebhookConfig(c.UserContext(), deviceID); err == nil && current != nil {
+		insecureSkipVerify = current.WebhookInsecureSkipVerify
+	}
+
+	config := &chatstorage.DeviceWebhookConfig{
+		WebhookURL:                &webhookURL,
+		WebhookSecret:             secret,
+		WebhookEvents:             strings.Join(events, ","),
+		WebhookInsecureSkipVerify: insecureSkipVerify,
+	}
+	if err := handler.Service.SetDeviceWebhookConfig(c.UserContext(), deviceID, config); err != nil {
+		return webhookConfigErrorResponse(c, err)
+	}
+
+	device, err := handler.Service.GetDevice(c.UserContext(), deviceID)
+	if err != nil {
+		return webhookConfigErrorResponse(c, err)
+	}
+	stored, err := handler.Service.GetDeviceWebhookConfig(c.UserContext(), deviceID)
+	if err != nil {
+		return webhookConfigErrorResponse(c, err)
+	}
+	storedEvents := []string{}
+	storedURL := ""
+	storedInsecure := false
+	storedSecret := ""
+	if stored != nil {
+		if stored.WebhookEvents != "" {
+			storedEvents = strings.Split(stored.WebhookEvents, ",")
+		}
+		if stored.WebhookURL != nil {
+			storedURL = *stored.WebhookURL
+		}
+		storedInsecure = stored.WebhookInsecureSkipVerify
+		storedSecret = stored.WebhookSecret
+	}
+
+	result := map[string]any{
+		"id":                           device.ID,
+		"display_name":                 device.DisplayName,
+		"jid":                          device.JID,
+		"state":                        device.State,
+		"created_at":                   device.CreatedAt,
+		"webhook_url":                  storedURL,
+		"webhook_events":               storedEvents,
+		"webhook_insecure_skip_verify": storedInsecure,
+		"webhook_secret_set":           strings.TrimSpace(storedSecret) != "",
+		"webhook_secret_sha10":         utils.SecretSHA10(storedSecret),
+	}
+
+	return c.JSON(utils.ResponseData{
+		Status:  200,
+		Code:    "SUCCESS",
+		Message: "Device webhook config updated",
 		Results: result,
 	})
 }

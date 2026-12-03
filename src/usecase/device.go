@@ -81,6 +81,8 @@ func (s *serviceDevice) AddDevice(ctx context.Context, deviceID string, webhook 
 		if err := storage.SetDeviceWebhookConfig(inst.ID(), webhook); err != nil {
 			return nil, fmt.Errorf("device %s created but webhook config could not be saved: %w", deviceID, err)
 		}
+		// Audit every webhook-config write, including the creation snapshot.
+		logWebhookConfigWrite(webhookAuditSourceAddDevice, inst.ID(), inst.JID(), nil, webhook)
 	}
 	device := convertInstance(inst)
 	return &device, nil
@@ -343,7 +345,8 @@ func (s *serviceDevice) SetDeviceWebhookConfig(ctx context.Context, deviceID str
 	if s.manager == nil {
 		return fmt.Errorf("device manager not initialized")
 	}
-	if _, ok := s.manager.GetDevice(deviceID); !ok {
+	inst, ok := s.manager.GetDevice(deviceID)
+	if !ok {
 		return pkgError.ErrDeviceNotFound
 	}
 	storage := s.manager.GetStorage()
@@ -351,9 +354,15 @@ func (s *serviceDevice) SetDeviceWebhookConfig(ctx context.Context, deviceID str
 		return fmt.Errorf("storage not available")
 	}
 
+	// Snapshot the previous override so the audit line can name the fields that
+	// actually changed. A read failure must not block the write.
+	before, _ := storage.GetDeviceWebhookConfig(deviceID)
+
 	if err := storage.SetDeviceWebhookConfig(deviceID, config); err != nil {
 		return fmt.Errorf("failed to set device webhook config: %w", err)
 	}
+
+	logWebhookConfigWrite(webhookAuditSourceUpdateRoute, deviceID, inst.JID(), before, config)
 
 	websocket.Broadcast <- websocket.BroadcastMessage{
 		Code:    "DEVICE_WEBHOOK_CONFIG_UPDATED",
