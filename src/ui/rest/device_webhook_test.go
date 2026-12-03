@@ -46,6 +46,9 @@ func (s *webhookRouteStubUsecase) GetDeviceWebhookConfig(_ context.Context, _ st
 }
 
 func (s *webhookRouteStubUsecase) SetDeviceWebhookConfig(_ context.Context, _ string, config *chatstorage.DeviceWebhookConfig) error {
+	if s.getDeviceErr != nil {
+		return s.getDeviceErr
+	}
 	s.setCalls++
 	s.lastConfig = config
 	url := ""

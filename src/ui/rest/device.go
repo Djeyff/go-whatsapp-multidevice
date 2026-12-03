@@ -1,7 +1,6 @@
 package rest
 
 import (
-	"errors"
 	"net/url"
 	"regexp"
 	"strings"
@@ -123,7 +122,7 @@ var webhookEventNamePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 // list while preserving first-seen order.
 func normalizeWebhookEvents(raw []string) ([]string, error) {
 	if len(raw) == 0 {
-		return nil, errors.New("events must be a non-empty list of event names")
+		return nil, pkgError.ValidationError("events must be a non-empty list of event names")
 	}
 	seen := make(map[string]struct{}, len(raw))
 	events := make([]string, 0, len(raw))
@@ -133,7 +132,7 @@ func normalizeWebhookEvents(raw []string) ([]string, error) {
 			continue
 		}
 		if !webhookEventNamePattern.MatchString(event) {
-			return nil, errors.New("events must contain only letters, digits, '.', '_' or '-'")
+			return nil, pkgError.ValidationError("events must contain only letters, digits, '.', '_' or '-'")
 		}
 		key := strings.ToLower(event)
 		if _, ok := seen[key]; ok {
@@ -143,24 +142,9 @@ func normalizeWebhookEvents(raw []string) ([]string, error) {
 		events = append(events, event)
 	}
 	if len(events) == 0 {
-		return nil, errors.New("events must be a non-empty list of event names")
+		return nil, pkgError.ValidationError("events must be a non-empty list of event names")
 	}
 	return events, nil
-}
-
-func webhookConfigErrorResponse(c *fiber.Ctx, err error) error {
-	status := fiber.StatusInternalServerError
-	code := "DEVICE_WEBHOOK_ERROR"
-	if errors.Is(err, pkgError.ErrDeviceNotFound) {
-		status = fiber.StatusNotFound
-		code = "DEVICE_NOT_FOUND"
-	}
-	return c.Status(status).JSON(utils.ResponseData{
-		Status:  status,
-		Code:    code,
-		Message: err.Error(),
-		Results: nil,
-	})
 }
 
 // UpdateDeviceWebhook replaces the per-device webhook configuration.
@@ -172,12 +156,7 @@ func webhookConfigErrorResponse(c *fiber.Ctx, err error) error {
 func (handler *Device) UpdateDeviceWebhook(c *fiber.Ctx) error {
 	deviceID := strings.TrimSpace(c.Params("device_id"))
 	if deviceID == "" {
-		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
-			Status:  fiber.StatusBadRequest,
-			Code:    "BAD_REQUEST",
-			Message: "device_id is required",
-			Results: nil,
-		})
+		utils.PanicIfNeeded(pkgError.ValidationError("device_id is required"))
 	}
 
 	var req struct {
@@ -187,46 +166,20 @@ func (handler *Device) UpdateDeviceWebhook(c *fiber.Ctx) error {
 		InsecureSkipVerify *bool    `json:"insecure_skip_verify"`
 	}
 	if err := c.BodyParser(&req); err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
-			Status:  fiber.StatusBadRequest,
-			Code:    "BAD_REQUEST",
-			Message: "Invalid request body",
-			Results: nil,
-		})
+		utils.PanicIfNeeded(pkgError.ValidationError("invalid request body"))
 	}
 
 	webhookURL := strings.TrimSpace(req.URL)
 	if webhookURL == "" {
-		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
-			Status:  fiber.StatusBadRequest,
-			Code:    "BAD_REQUEST",
-			Message: "url is required",
-			Results: nil,
-		})
+		utils.PanicIfNeeded(pkgError.ValidationError("url is required"))
 	}
 	parsedURL, err := url.Parse(webhookURL)
 	if err != nil || parsedURL.Host == "" || (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
-		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
-			Status:  fiber.StatusBadRequest,
-			Code:    "BAD_REQUEST",
-			Message: "url must be an absolute http(s) URL",
-			Results: nil,
-		})
+		utils.PanicIfNeeded(pkgError.ValidationError("url must be an absolute http(s) URL"))
 	}
 
 	events, err := normalizeWebhookEvents(req.Events)
-	if err != nil {
-		return c.Status(fiber.StatusBadRequest).JSON(utils.ResponseData{
-			Status:  fiber.StatusBadRequest,
-			Code:    "BAD_REQUEST",
-			Message: err.Error(),
-			Results: nil,
-		})
-	}
-
-	if _, err := handler.Service.GetDevice(c.UserContext(), deviceID); err != nil {
-		return webhookConfigErrorResponse(c, err)
-	}
+	utils.PanicIfNeeded(err)
 
 	// Omitting the secret or sending "" clears the per-device override.
 	secret := ""
@@ -246,18 +199,15 @@ func (handler *Device) UpdateDeviceWebhook(c *fiber.Ctx) error {
 		WebhookEvents:             strings.Join(events, ","),
 		WebhookInsecureSkipVerify: insecureSkipVerify,
 	}
-	if err := handler.Service.SetDeviceWebhookConfig(c.UserContext(), deviceID, config); err != nil {
-		return webhookConfigErrorResponse(c, err)
-	}
+	// Typed errors propagate through the recovery middleware: ErrDeviceNotFound
+	// maps to 404, ValidationError to 400, anything else to 500.
+	err = handler.Service.SetDeviceWebhookConfig(c.UserContext(), deviceID, config)
+	utils.PanicIfNeeded(err)
 
 	device, err := handler.Service.GetDevice(c.UserContext(), deviceID)
-	if err != nil {
-		return webhookConfigErrorResponse(c, err)
-	}
+	utils.PanicIfNeeded(err)
 	stored, err := handler.Service.GetDeviceWebhookConfig(c.UserContext(), deviceID)
-	if err != nil {
-		return webhookConfigErrorResponse(c, err)
-	}
+	utils.PanicIfNeeded(err)
 	storedEvents := []string{}
 	storedURL := ""
 	storedInsecure := false
