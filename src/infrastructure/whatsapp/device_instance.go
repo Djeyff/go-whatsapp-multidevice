@@ -7,6 +7,7 @@ import (
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -29,6 +30,11 @@ type DeviceInstance struct {
 	passkeyCode          string
 	passkeySkipHandoffUX bool
 	pairingSession       *PairingSession
+
+	// clientOutdatedRetriedVersion is the advertised client version this device was last
+	// reconnected with right after a 405. The same version is never retried immediately
+	// twice, so a version WhatsApp still rejects cannot become a retry loop.
+	clientOutdatedRetriedVersion store.WAVersionContainer
 }
 
 func NewDeviceInstance(deviceID string, client *whatsmeow.Client, chatStorageRepo domainChatStorage.IChatStorageRepository) *DeviceInstance {
@@ -124,6 +130,21 @@ func (d *DeviceInstance) SetClient(client *whatsmeow.Client) {
 	d.refreshIdentityLocked()
 	d.state = domainDevice.DeviceStateDisconnected
 	d.lastSeenAt = time.Now()
+	// A new client has not retried any version yet.
+	d.clientOutdatedRetriedVersion = store.WAVersionContainer{}
+}
+
+// claimClientOutdatedRetry reports whether the device may be reconnected immediately
+// with the given advertised version after a 405, and records the retry. It answers
+// true only for a version strictly newer than the one already retried for this device.
+func (d *DeviceInstance) claimClientOutdatedRetry(version store.WAVersionContainer) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.clientOutdatedRetriedVersion.LessThan(version) {
+		return false
+	}
+	d.clientOutdatedRetriedVersion = version
+	return true
 }
 
 // ResetClient detaches the WhatsApp client and clears the session-derived identity
@@ -141,6 +162,7 @@ func (d *DeviceInstance) ResetClient() {
 	d.jid = ""
 	d.phoneNumber = ""
 	d.state = domainDevice.DeviceStateDisconnected
+	d.clientOutdatedRetriedVersion = store.WAVersionContainer{}
 }
 
 func (d *DeviceInstance) GetOrCreatePairingSession(factory func() *PairingSession) (*PairingSession, bool) {
