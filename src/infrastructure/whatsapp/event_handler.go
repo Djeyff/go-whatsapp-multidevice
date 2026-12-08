@@ -54,6 +54,8 @@ func handler(ctx context.Context, instance *DeviceInstance, rawEvt any) {
 		handleTransientDisconnect(ctx, instance)
 	case *events.ConnectFailure:
 		handleConnectFailure(ctx, instance, evt)
+	case *events.ClientOutdated:
+		handleClientOutdated(ctx, instance, client)
 	case *events.TemporaryBan:
 		handleTemporaryBan(ctx, instance, evt)
 	case *events.UndecryptableMessage:

@@ -511,6 +511,11 @@ func initApp() {
 	chatStorageSchemaReady.Store(true)
 	whatsapp.StartProcessorForwardRetryWorker(chatStorageRepo)
 
+	// Keep the advertised WhatsApp Web client version current BEFORE the first client
+	// connects: WhatsApp raises the minimum accepted version without notice and answers
+	// a stale one with 405 "Client outdated" on every connect (incident 2026-12-07).
+	whatsapp.StartWAVersionGuard(ctx)
+
 	whatsappDB := whatsapp.InitWaDB(ctx, config.DBURI)
 	var keysDB *sqlstore.Container
 	if config.DBKeysURI != "" {
