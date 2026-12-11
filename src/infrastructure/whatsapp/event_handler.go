@@ -240,6 +240,7 @@ func handleConnectionEvents(_ context.Context, client *whatsmeow.Client, instanc
 	}
 	if instance != nil {
 		instance.UpdateStateFromClient()
+		MaybeTriggerReconnectBackfill(context.Background(), client, instance)
 
 		// Persist updated JID/DisplayName to database after successful connection
 		// Skip if instance.ID looks like a JID (auto-created device) to avoid recreating deleted duplicates
@@ -273,6 +274,9 @@ func handleStreamReplaced(ctx context.Context, instance *DeviceInstance) {
 }
 
 func handleTransientDisconnect(ctx context.Context, instance *DeviceInstance) {
+	if instance != nil {
+		defaultReconnectBackfill.RecordDisconnect(instance.ID())
+	}
 	notifySessionEvent(ctx, instance, "disconnect", "info", "whatsapp_transient_disconnect", "WhatsApp websocket disconnected and may reconnect automatically")
 }
 

@@ -41,6 +41,10 @@ func ConsumePairingQRChannel(session *PairingSession, events <-chan whatsmeow.QR
 		var ok bool
 		select {
 		case <-lifetimeExpired:
+			if session.IsPhoneCodeIssued() {
+				lifetimeExpired = nil
+				continue
+			}
 			expirePairingSession(session, consumer, now())
 			return
 		case <-session.Context().Done():
@@ -54,7 +58,7 @@ func ConsumePairingQRChannel(session *PairingSession, events <-chan whatsmeow.QR
 			}
 		}
 		eventAt := now()
-		if !lifetimeDeadline.IsZero() && !eventAt.Before(lifetimeDeadline) {
+		if !lifetimeDeadline.IsZero() && !session.IsPhoneCodeIssued() && !eventAt.Before(lifetimeDeadline) {
 			expirePairingSession(session, consumer, eventAt)
 			return
 		}
@@ -78,6 +82,11 @@ func ConsumePairingQRChannel(session *PairingSession, events <-chan whatsmeow.QR
 			session.MarkTerminal(PairingSessionPaired, "", now())
 			return
 		case whatsmeow.QRChannelTimeout.Event:
+			if session.IsPhoneCodeIssued() {
+				// Keep the socket alive while waiting for the user to finish
+				// entering the 8-digit phone pairing code on their phone.
+				return
+			}
 			session.MarkTerminal(PairingSessionExpired, "qr_window_expired", now())
 			return
 		case whatsmeow.QRChannelClientOutdated.Event:
@@ -145,6 +154,19 @@ type PairingSession struct {
 	errorCode            string
 	terminalAt           time.Time
 	phonePairingInFlight bool
+	phoneCodeIssued      bool
+}
+
+func (s *PairingSession) MarkPhoneCodeIssued() {
+	s.mu.Lock()
+	s.phoneCodeIssued = true
+	s.mu.Unlock()
+}
+
+func (s *PairingSession) IsPhoneCodeIssued() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.phoneCodeIssued
 }
 
 func (s *PairingSession) BeginPhonePairing() bool {
