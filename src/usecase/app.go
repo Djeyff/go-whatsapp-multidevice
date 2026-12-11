@@ -101,6 +101,16 @@ func (service *serviceApp) getOrStartPairingSession(instance *whatsapp.DeviceIns
 			},
 			RemoveImageAfter: func(path string, after time.Duration) {
 				time.AfterFunc(after+30*time.Second, func() {
+					// RET-1102: never delete the PNG that an active pairing session is still serving.
+					snap := session.Snapshot()
+					if !session.IsTerminal() && snap.ImagePath == path {
+						time.AfterFunc(60*time.Second, func() {
+							if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+								logrus.Warnf("[LOGIN] failed to remove expired QR image")
+							}
+						})
+						return
+					}
 					if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 						logrus.Warnf("[LOGIN] failed to remove expired QR image")
 					}
@@ -138,8 +148,12 @@ func loginResponseFromPairingSnapshot(snapshot whatsapp.PairingSessionSnapshot, 
 	if remaining < 0 {
 		remaining = 0
 	}
+	imagePath := snapshot.ImagePath
+	if snapshot.State == whatsapp.PairingSessionExpired || snapshot.State == whatsapp.PairingSessionFailed {
+		imagePath = ""
+	}
 	return domainApp.LoginResponse{
-		ImagePath:        snapshot.ImagePath,
+		ImagePath:        imagePath,
 		Duration:         int64(remaining / time.Second),
 		PairingSessionID: snapshot.SessionID,
 		QRGeneration:     snapshot.Generation,
@@ -195,7 +209,8 @@ func (service *serviceApp) LoginWithCode(ctx context.Context, deviceID string, p
 		return loginCode, pkgError.ErrAlreadyLoggedIn
 	}
 
-	session, err := service.getOrStartPairingSession(instance, client, 0, false)
+	// RET-1102: replace an expired QR session cleanly instead of reusing a dead one.
+	session, err := service.getOrStartPairingSession(instance, client, 0, true)
 	if err != nil {
 		whatsapp.NotifySessionEvent(context.Background(), instance, "reconnect_blocked", "attention", "pairing_code_connect_failed", "WhatsApp pairing-code login could not establish a connection")
 		return loginCode, err
@@ -203,13 +218,18 @@ func (service *serviceApp) LoginWithCode(ctx context.Context, deviceID string, p
 
 	logrus.Infof("[LOGIN_CODE][%s] Starting phone pairing after QR readiness", deviceID)
 	loginCode, err = pairPhoneAfterReadiness(ctx, session, func(pairCtx context.Context) (string, error) {
-		return client.PairPhone(pairCtx, phoneNumber, true, whatsmeow.PairClientOtherWebClient, config.PairingClientDisplayName())
+		// RET-1102: WhatsApp requires PairClientChrome to match "Chrome (Linux)";
+		// PairClientOtherWebClient mismatches Chrome (Linux) and stalls/rejects completion.
+		return client.PairPhone(pairCtx, phoneNumber, true, whatsmeow.PairClientChrome, config.PairingClientDisplayName())
 	})
 	if err != nil {
 		logrus.Warnf("[LOGIN_CODE][%s] phone pairing failed", deviceID)
 		whatsapp.NotifySessionEvent(context.Background(), instance, "reconnect_blocked", "attention", "pairing_code_request_failed", "WhatsApp pairing-code request failed")
 		return loginCode, err
 	}
+	// Prevent any QR lifetime timer inherited from an earlier Login call from
+	// disconnecting the socket while the user enters the code on their phone.
+	session.MarkPhoneCodeIssued()
 
 	instance.UpdateStateFromClient()
 	logrus.Infof("[LOGIN_CODE][%s] phone pairing code generated", deviceID)

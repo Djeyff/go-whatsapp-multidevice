@@ -24,10 +24,17 @@ type autoConnectService interface {
 // sessions with no registered device record, or marked disconnected by the
 // optional identity service, are skipped+warned instead of connected. Seam
 // for tests, same defer/restore idiom as the fork's other test seams.
-var shouldAutoConnectFn = whatsapp.ShouldAutoConnect
+var (
+	shouldAutoConnectFn    = whatsapp.ShouldAutoConnect
+	autoConnectBootDelay   = 2 * time.Second
+	autoConnectRetryDelays = []time.Duration{10 * time.Second, 25 * time.Second}
+	autoReconnectInterval  = 45 * time.Second
+)
 
 func SetAutoConnectAfterBooting(service autoConnectService) {
-	time.Sleep(2 * time.Second)
+	if autoConnectBootDelay > 0 {
+		time.Sleep(autoConnectBootDelay)
+	}
 	devices, err := service.FetchDevices(context.Background())
 	if err != nil || len(devices) == 0 {
 		logrus.Warn("auto-connect skipped: no devices available")
@@ -39,6 +46,7 @@ func SetAutoConnectAfterBooting(service autoConnectService) {
 	skippedNoRecord := 0
 	skippedIdentityDisconnected := 0
 	failed := 0
+	var retryQueue []domainApp.DevicesResponse
 	for _, device := range devices {
 		attempted++
 		verdict := shouldAutoConnectFn(context.Background(), device.Device, device.JID)
@@ -57,13 +65,39 @@ func SetAutoConnectAfterBooting(service autoConnectService) {
 				logrus.Debugf("auto-connect skipped stale deleted session device=%s", device.Device)
 				continue
 			}
-			failed++
-			logrus.Warnf("auto-connect failed for device %s: %v", device.Device, err)
+			retryQueue = append(retryQueue, device)
+			logrus.Warnf("auto-connect failed for device %s (queued for fast retry): %v", device.Device, err)
 		} else {
 			connected++
 			logrus.Debugf("auto-connected device %s", device.Device)
 		}
 	}
+	// RET-1102: bounded fast retry passes so transient post-restart connect
+	// errors recover invisibly within 60 seconds without waiting for the fallback loop.
+	for attemptIdx, delay := range autoConnectRetryDelays {
+		if len(retryQueue) == 0 {
+			break
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		var stillFailed []domainApp.DevicesResponse
+		for _, device := range retryQueue {
+			if err := service.Reconnect(context.Background(), device.Device); err != nil {
+				if IsAutoConnectSessionDeleted(err) {
+					staleSessionDeleted++
+					continue
+				}
+				stillFailed = append(stillFailed, device)
+				logrus.Warnf("auto-connect fast retry %d failed for device %s: %v", attemptIdx+1, device.Device, err)
+			} else {
+				connected++
+				logrus.Infof("auto-connected device %s on fast retry %d", device.Device, attemptIdx+1)
+			}
+		}
+		retryQueue = stillFailed
+	}
+	failed = len(retryQueue)
 	fields := logrus.Fields{
 		"attempted":                     attempted,
 		"connected":                     connected,
@@ -92,10 +126,10 @@ func SetAutoReconnectChecking(cli *whatsmeow.Client) {
 		logrus.Warn("SetAutoReconnectChecking was called with a nil WhatsApp client; skipping auto-reconnect loop")
 		return
 	}
-	// Run every 5 minutes to check if the connection is still alive, if not, reconnect
+	// Fallback loop checks every 45s (RET-1102: recover within 60s if a transient drop occurs)
 	go func() {
 		for {
-			time.Sleep(5 * time.Minute)
+			time.Sleep(autoReconnectInterval)
 			if !cli.IsConnected() {
 				_ = cli.Connect()
 			}

@@ -88,6 +88,19 @@ func ShouldAutoConnect(ctx context.Context, deviceID, jid string) AutoConnectVer
 		return AutoConnectVerdict{Allow: true}
 	}
 	if record == nil {
+		// RET-1102: when the tenant identity service is configured, verify
+		// whether the session is actively linked on the tenant side even if
+		// this instance's local SQLite device registry row was lost/unseeded.
+		if strings.TrimSpace(config.RetenaAutoConnectIdentityURL) != "" {
+			connected, idErr := autoConnectIdentityCheckFn(ctx, sessionJID)
+			if idErr == nil && connected {
+				logrus.WithFields(logrus.Fields{
+					"event": "auto_connect_gate", "outcome": "allowed_via_identity_service",
+					"device_ref": deviceRef,
+				}).Info("[AUTO_CONNECT] local registry row missing; tenant identity confirms active session")
+				return AutoConnectVerdict{Allow: true}
+			}
+		}
 		logrus.WithFields(logrus.Fields{
 			"event": "auto_connect_gate", "outcome": "skipped",
 			"reason":     AutoConnectSkipNoRegisteredRecord,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	domainApp "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/app"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
@@ -153,4 +154,50 @@ func TestIsAutoConnectSessionDeleted(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSetAutoConnectAfterBooting_FastRetriesTransientFailure proves RET-1102
+// invisible boot recovery retries transient failures within 60s.
+func TestSetAutoConnectAfterBooting_FastRetriesTransientFailure(t *testing.T) {
+	prevBoot := autoConnectBootDelay
+	prevRetries := autoConnectRetryDelays
+	autoConnectBootDelay = 0
+	autoConnectRetryDelays = []time.Duration{0, 0}
+	t.Cleanup(func() {
+		autoConnectBootDelay = prevBoot
+		autoConnectRetryDelays = prevRetries
+	})
+	withAutoConnectGate(t, func(_ context.Context, _, _ string) whatsapp.AutoConnectVerdict {
+		return whatsapp.AutoConnectVerdict{Allow: true}
+	})
+	attempts := 0
+	stub := &flakyAutoConnectStub{
+		devices: []domainApp.DevicesResponse{{Name: "tenant", Device: "18498837876@s.whatsapp.net"}},
+		reconnectFn: func() error {
+			attempts++
+			if attempts == 1 {
+				return errors.New("temporary dns lookup failure")
+			}
+			return nil
+		},
+	}
+
+	SetAutoConnectAfterBooting(stub)
+
+	if attempts != 2 {
+		t.Fatalf("expected 2 reconnect attempts (initial + 1 fast retry), got %d", attempts)
+	}
+}
+
+type flakyAutoConnectStub struct {
+	devices     []domainApp.DevicesResponse
+	reconnectFn func() error
+}
+
+func (s *flakyAutoConnectStub) FetchDevices(_ context.Context) ([]domainApp.DevicesResponse, error) {
+	return s.devices, nil
+}
+
+func (s *flakyAutoConnectStub) Reconnect(_ context.Context, _ string) error {
+	return s.reconnectFn()
 }
