@@ -1,13 +1,16 @@
 package cmd
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -30,6 +33,7 @@ import (
 	"github.com/gofiber/template/html/v2"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"go.mau.fi/whatsmeow"
 )
 
 func passivePresenceHeartbeatPath() string {
@@ -519,7 +523,96 @@ func restServer(_ *cobra.Command, _ []string) {
 		logrus.Infof("[version] 🟣 commit=%s pipeline=%s go=%s", commitSHA, pipelineID, runtime.Version())
 	}
 
-	if err := app.Listen(config.AppHost + ":" + config.AppPort); err != nil {
-		logrus.Fatalln("Failed to start: ", err.Error())
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stopSignals()
+
+	listenAddr := config.AppHost + ":" + config.AppPort
+	listenErrCh := make(chan error, 1)
+	go func() {
+		listenErrCh <- app.Listen(listenAddr)
+	}()
+
+	select {
+	case err := <-listenErrCh:
+		if err != nil {
+			logrus.Fatalln("Failed to start: ", err.Error())
+		}
+		return
+	case <-signalCtx.Done():
+		stopSignals()
+		logrus.WithFields(logrus.Fields{
+			"event": "gowa_graceful_shutdown_started",
+		}).Info("Received shutdown signal; initiating graceful shutdown")
+		performGracefulShutdown(app, dm)
 	}
+}
+
+const (
+	httpShutdownTimeout = 5 * time.Second
+	webhookDrainTimeout = 15 * time.Second
+)
+
+func disconnectActiveWhatsAppClients(dm *whatsapp.DeviceManager) int {
+	seen := make(map[*whatsmeow.Client]struct{})
+	disconnectClient := func(cli *whatsmeow.Client) {
+		if cli == nil {
+			return
+		}
+		if _, exists := seen[cli]; exists {
+			return
+		}
+		seen[cli] = struct{}{}
+		cli.EnableAutoReconnect = false
+		cli.Disconnect()
+	}
+
+	if dm != nil {
+		for _, inst := range dm.ListDevices() {
+			if inst == nil {
+				continue
+			}
+			disconnectClient(inst.GetClient())
+		}
+	}
+	disconnectClient(whatsapp.GetClient())
+	disconnectClient(whatsappCli)
+
+	return len(seen)
+}
+
+func performGracefulShutdown(app *fiber.App, dm *whatsapp.DeviceManager) {
+	startedAt := time.Now()
+
+	var httpShutdownErr error
+	if app != nil {
+		if err := app.ShutdownWithTimeout(httpShutdownTimeout); err != nil {
+			httpShutdownErr = err
+			logrus.WithFields(logrus.Fields{
+				"event": "gowa_http_shutdown_error",
+				"error": err.Error(),
+			}).Warn("Fiber HTTP shutdown returned an error")
+		}
+	}
+
+	disconnectedClients := disconnectActiveWhatsAppClients(dm)
+
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), webhookDrainTimeout)
+	defer cancelDrain()
+	drainErr := whatsapp.DrainPendingWebhooks(drainCtx)
+	if drainErr != nil {
+		logrus.WithFields(logrus.Fields{
+			"event": "gowa_webhook_drain_timeout",
+			"error": drainErr.Error(),
+		}).Warn("Timed out waiting for pending webhooks to drain")
+	}
+
+	sentry.Flush(2 * time.Second)
+
+	logrus.WithFields(logrus.Fields{
+		"event":                "gowa_graceful_shutdown_complete",
+		"disconnected_clients": disconnectedClients,
+		"http_shutdown_ok":     httpShutdownErr == nil,
+		"webhook_drain_ok":     drainErr == nil,
+		"duration_ms":          time.Since(startedAt).Milliseconds(),
+	}).Info("GoWA graceful shutdown complete")
 }

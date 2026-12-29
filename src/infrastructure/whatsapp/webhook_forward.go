@@ -81,6 +81,73 @@ func getContactMutex(phone string) *sync.Mutex {
 	return &contactMutexShards[h.Sum32()%mutexShardCount]
 }
 
+var (
+	pendingWebhooksMu       sync.Mutex
+	pendingWebhooksInFlight int
+	pendingWebhooksWG       *sync.WaitGroup
+)
+
+// dispatchWebhookAsync launches an asynchronous webhook delivery goroutine
+// tracked by an internal sync.WaitGroup so DrainPendingWebhooks can wait for
+// in-flight submissions during graceful shutdown.
+func dispatchWebhookAsync(fn func()) {
+	pendingWebhooksMu.Lock()
+	if pendingWebhooksInFlight == 0 {
+		pendingWebhooksWG = &sync.WaitGroup{}
+	}
+	wg := pendingWebhooksWG
+	pendingWebhooksInFlight++
+	wg.Add(1)
+	pendingWebhooksMu.Unlock()
+
+	go func() {
+		defer func() {
+			pendingWebhooksMu.Lock()
+			wg.Done()
+			pendingWebhooksInFlight--
+			pendingWebhooksMu.Unlock()
+		}()
+		fn()
+	}()
+}
+
+// DrainPendingWebhooks waits until all in-flight asynchronous webhook deliveries
+// finish or ctx is canceled/exceeds its deadline. Returns nil on clean drain or
+// ctx.Err() on timeout/cancellation.
+func DrainPendingWebhooks(ctx context.Context) error {
+	for {
+		pendingWebhooksMu.Lock()
+		if pendingWebhooksInFlight == 0 || pendingWebhooksWG == nil {
+			pendingWebhooksMu.Unlock()
+			return nil
+		}
+		wg := pendingWebhooksWG
+		pendingWebhooksMu.Unlock()
+
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+
+		if ctx == nil {
+			<-done
+			continue
+		}
+
+		select {
+		case <-done:
+			// Re-check under lock in case another async webhook started concurrently.
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // forwardPayloadToConfiguredWebhooks attempts to deliver the provided payload to every configured webhook URL.
 // It only returns an error when all webhook deliveries fail. Partial failures are logged and suppressed so
 // successful targets still receive the event.
@@ -124,7 +191,9 @@ func forwardPayloadToConfiguredWebhooks(ctx context.Context, payload map[string]
 	}
 
 	if chatwootAllowed {
-		go forwardToChatwoot(ctx, payload, eventName)
+		dispatchWebhookAsync(func() {
+			forwardToChatwoot(ctx, payload, eventName)
+		})
 	}
 	if webhookErr != nil {
 		deviceID, repo := chatwootLinkStorageFromContext(ctx)

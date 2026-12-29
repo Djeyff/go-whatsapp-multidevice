@@ -2,7 +2,9 @@ package whatsapp
 
 import (
 	"context"
+	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
@@ -14,6 +16,132 @@ import (
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
+
+const duplicateReplaySuppressLogInterval = 60 * time.Second
+
+type duplicateReplaySuppressLogLimiter struct {
+	mu              sync.Mutex
+	lastLoggedAt    time.Time
+	suppressedSince uint64
+}
+
+var duplicateReplaySuppressLog duplicateReplaySuppressLogLimiter
+
+func (l *duplicateReplaySuppressLogLimiter) record(now time.Time) (bool, uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.suppressedSince++
+	if l.lastLoggedAt.IsZero() || now.Sub(l.lastLoggedAt) >= duplicateReplaySuppressLogInterval {
+		count := l.suppressedSince
+		l.suppressedSince = 0
+		l.lastLoggedAt = now
+		return true, count
+	}
+	return false, 0
+}
+
+func isDuplicateReplayWebhookSuppressionEnabled() bool {
+	return !strings.EqualFold(strings.TrimSpace(os.Getenv("RETENA_WEBHOOK_SUPPRESS_DUPLICATE_REPLAY")), "false")
+}
+
+func isPlainMessageForDuplicateSuppression(evt *events.Message) bool {
+	if evt == nil || evt.Message == nil || strings.TrimSpace(evt.Info.ID) == "" {
+		return false
+	}
+	if evt.Message.GetReactionMessage() != nil ||
+		evt.Message.GetSecretEncryptedMessage() != nil ||
+		evt.Message.GetProtocolMessage() != nil {
+		return false
+	}
+	msg := utils.UnwrapMessage(evt.Message)
+	if msg == nil {
+		return false
+	}
+	if msg.GetReactionMessage() != nil ||
+		msg.GetSecretEncryptedMessage() != nil ||
+		msg.GetProtocolMessage() != nil {
+		return false
+	}
+	return true
+}
+
+func resolveMessageDeviceID(ctx context.Context, client *whatsmeow.Client) string {
+	deviceID := ""
+	if inst, ok := DeviceFromContext(ctx); ok && inst != nil {
+		deviceID = strings.TrimSpace(inst.JID())
+		if deviceID == "" {
+			deviceID = strings.TrimSpace(inst.ID())
+		}
+	}
+	if deviceID == "" && client != nil && client.Store != nil && client.Store.ID != nil {
+		deviceID = client.Store.ID.ToNonAD().String()
+	}
+	return deviceID
+}
+
+func hasStoredMessagePayload(existing *domainChatStorage.Message) bool {
+	if existing == nil {
+		return false
+	}
+	return strings.TrimSpace(existing.Content) != "" ||
+		strings.TrimSpace(existing.MediaType) != "" ||
+		strings.TrimSpace(existing.URL) != ""
+}
+
+func shouldSuppressDuplicateReplayWebhook(ctx context.Context, evt *events.Message, chatStorageRepo domainChatStorage.IChatStorageRepository, client *whatsmeow.Client) bool {
+	if !isDuplicateReplayWebhookSuppressionEnabled() {
+		return false
+	}
+	if !isPlainMessageForDuplicateSuppression(evt) {
+		return false
+	}
+	if chatStorageRepo == nil {
+		return false
+	}
+
+	var (
+		existing *domainChatStorage.Message
+		err      error
+	)
+	deviceID := resolveMessageDeviceID(ctx, client)
+	if deviceID != "" {
+		existing, err = chatStorageRepo.GetMessageByIDAndDevice(deviceID, evt.Info.ID)
+	} else {
+		existing, err = chatStorageRepo.GetMessageByID(evt.Info.ID)
+	}
+	if err != nil {
+		logrus.WithFields(logrus.Fields{
+			"event":       "webhook_duplicate_lookup_failed",
+			"outcome":     "fail_open",
+			"message_ref": safeLogRef("message", string(evt.Info.ID)),
+			"error_class": safeErrorClass(err),
+		}).Warn("Duplicate replay lookup failed; failing open to forward webhook")
+		return false
+	}
+	return hasStoredMessagePayload(existing)
+}
+
+func logDuplicateReplayWebhookSuppressed(client *whatsmeow.Client, evt *events.Message) {
+	shouldLog, count := duplicateReplaySuppressLog.record(time.Now())
+	if !shouldLog {
+		return
+	}
+	deviceRef := safeLogRef("device", "missing")
+	if client != nil && client.Store != nil && client.Store.ID != nil {
+		deviceRef = safeLogRef("device", client.Store.ID.ToNonAD().String())
+	}
+	messageRef := safeLogRef("message", "missing")
+	if evt != nil {
+		messageRef = safeLogRef("message", string(evt.Info.ID))
+	}
+	logrus.WithFields(logrus.Fields{
+		"event":            "webhook_duplicate_suppressed",
+		"suppressed_count": count,
+		"window_seconds":   int(duplicateReplaySuppressLogInterval.Seconds()),
+		"device_ref":       deviceRef,
+		"message_ref":      messageRef,
+	}).Info("Suppressed duplicate replay webhook forward")
+}
 
 func handleMessage(ctx context.Context, evt *events.Message, chatStorageRepo domainChatStorage.IChatStorageRepository, client *whatsmeow.Client) {
 	logReceivedMessage(client, evt)
@@ -37,6 +165,8 @@ func handleMessage(ctx context.Context, evt *events.Message, chatStorageRepo dom
 		return
 	}
 
+	suppressWebhook := shouldSuppressDuplicateReplayWebhook(ctx, evt, chatStorageRepo, client)
+
 	if err := chatStorageRepo.CreateMessage(ctx, evt); err != nil {
 		logrus.WithFields(logrus.Fields{
 			"event": "message_store", "outcome": "failed",
@@ -54,6 +184,10 @@ func handleMessage(ctx context.Context, evt *events.Message, chatStorageRepo dom
 	handleAutoReply(ctx, evt, chatStorageRepo, client)
 
 	// Forward to webhook if configured
+	if suppressWebhook {
+		logDuplicateReplayWebhookSuppressed(client, evt)
+		return
+	}
 	handleWebhookForward(ctx, evt, client)
 }
 
@@ -167,7 +301,8 @@ func handleWebhookForward(ctx context.Context, evt *events.Message, client *what
 
 	// Forward to webhook if any webhook is configured (global or per-device)
 	// The forwardPayloadToConfiguredWebhooks function itself handles the no-op case
-	go func(e *events.Message, c *whatsmeow.Client) {
+	e, c := evt, client
+	dispatchWebhookAsync(func() {
 		webhookCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := forwardMessageToWebhook(webhookCtx, c, e); err != nil {
@@ -175,5 +310,5 @@ func handleWebhookForward(ctx context.Context, evt *events.Message, client *what
 				"event": "webhook_forward", "outcome": "failed", "error_class": safeErrorClass(err),
 			}).Error("Webhook forward failed")
 		}
-	}(evt, client)
+	})
 }
