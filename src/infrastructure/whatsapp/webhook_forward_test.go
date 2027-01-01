@@ -128,6 +128,68 @@ func TestForwardPayloadToConfiguredWebhooks_AllFail(t *testing.T) {
 	}
 }
 
+func TestIsEventWhitelistedForDevice_MessageLifecycle(t *testing.T) {
+	originalEvents := config.WhatsappWebhookEvents
+	t.Cleanup(func() { config.WhatsappWebhookEvents = originalEvents })
+
+	messageEvents := []string{"message", "message.revoked", "message.deleted", "message.edited", "message.reaction"}
+	for _, tc := range []struct {
+		name    string
+		device  *chatstorage.DeviceWebhookConfig
+		global  []string
+		allowed []string
+		blocked []string
+	}{
+		{
+			name:    "device message overrides global",
+			device:  &chatstorage.DeviceWebhookConfig{WebhookEvents: "message"},
+			global:  []string{"picture"},
+			allowed: messageEvents,
+			blocked: []string{"message.ack", "picture"},
+		},
+		{
+			name:    "global message",
+			global:  []string{"message"},
+			allowed: messageEvents,
+			blocked: []string{"message.ack", "picture"},
+		},
+		{
+			name:    "narrow device list overrides global message",
+			device:  &chatstorage.DeviceWebhookConfig{WebhookEvents: "message.deleted"},
+			global:  []string{"message"},
+			allowed: []string{"message.deleted"},
+			blocked: []string{"message", "message.revoked", "message.reaction", "message.edited"},
+		},
+		{
+			name:    "mixed case and whitespace",
+			device:  &chatstorage.DeviceWebhookConfig{WebhookEvents: " MESSAGE , picture "},
+			allowed: append(messageEvents, "picture", " MESSAGE.Reaction "),
+			blocked: []string{"message.ack", "message.other"},
+		},
+		{
+			name:    "blank device list falls back to global",
+			device:  &chatstorage.DeviceWebhookConfig{WebhookEvents: "  "},
+			global:  []string{"message"},
+			allowed: messageEvents,
+			blocked: []string{"message.ack", "picture"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config.WhatsappWebhookEvents = tc.global
+			for _, event := range tc.allowed {
+				if !isEventWhitelistedForDevice(event, tc.device) {
+					t.Errorf("expected %q to be allowed", event)
+				}
+			}
+			for _, event := range tc.blocked {
+				if isEventWhitelistedForDevice(event, tc.device) {
+					t.Errorf("expected %q to be filtered", event)
+				}
+			}
+		})
+	}
+}
+
 func TestForwardPayloadToConfiguredWebhooks_EventWhitelist_FilteredOut(t *testing.T) {
 	ctx := context.Background()
 	payload := map[string]any{"foo": "bar"}
