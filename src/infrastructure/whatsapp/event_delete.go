@@ -6,6 +6,7 @@ import (
 
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 )
 
@@ -31,9 +32,12 @@ func createDeletePayload(ctx context.Context, evt *events.DeleteForMe, message *
 	normalizedSenderJID := NormalizeJIDFromLID(ctx, evt.SenderJID, client)
 	payload["from"] = normalizedSenderJID.ToNonAD().String()
 
-	// Include original message information if available
+	chatJID := evt.ChatJID
+	payload["was_from_me"] = evt.IsFromMe
 	if message != nil {
-		payload["chat_id"] = message.ChatJID
+		if storedJID, err := types.ParseJID(message.ChatJID); err == nil && !storedJID.IsEmpty() {
+			chatJID = storedJID
+		}
 		payload["original_content"] = message.Content
 		payload["original_sender"] = message.Sender
 		payload["original_timestamp"] = message.Timestamp.Format(time.RFC3339)
@@ -44,6 +48,7 @@ func createDeletePayload(ctx context.Context, evt *events.DeleteForMe, message *
 			payload["original_filename"] = message.Filename
 		}
 	}
+	payload["chat_id"] = NormalizeJIDFromLID(ctx, chatJID, client).ToNonAD().String()
 
 	body["event"] = "message.deleted"
 	if deviceID != "" {
