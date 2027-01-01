@@ -251,18 +251,30 @@ func getWebhookURLsFromConfig(config *domainChatStorage.DeviceWebhookConfig) []s
 	return []string{*config.WebhookURL}
 }
 
+// Webhook subscriptions to "message" include lifecycle events, but not message.ack.
+func isDerivedMessageLifecycleEvent(eventName string) bool {
+	switch strings.ToLower(strings.TrimSpace(eventName)) {
+	case "message.reaction", "message.edited", "message.revoked", "message.deleted":
+		return true
+	}
+	return false
+}
+
 // isEventWhitelistedForDevice checks if an event is whitelisted for a specific device.
 // Uses device-specific events if set, otherwise falls back to global config.
 func isEventWhitelistedForDevice(eventName string, deviceConfig *domainChatStorage.DeviceWebhookConfig) bool {
-	if deviceConfig != nil && deviceConfig.WebhookEvents != "" {
+	if deviceConfig != nil && strings.TrimSpace(deviceConfig.WebhookEvents) != "" {
+		derived := isDerivedMessageLifecycleEvent(eventName)
 		for _, allowed := range strings.Split(deviceConfig.WebhookEvents, ",") {
-			if strings.EqualFold(strings.TrimSpace(allowed), eventName) {
+			allowed = strings.TrimSpace(allowed)
+			if strings.EqualFold(allowed, eventName) || (derived && strings.EqualFold(allowed, "message")) {
 				return true
 			}
 		}
 		return false
 	}
-	return len(config.WhatsappWebhookEvents) == 0 || isEventWhitelisted(eventName)
+	return len(config.WhatsappWebhookEvents) == 0 || isEventWhitelisted(eventName) ||
+		(isDerivedMessageLifecycleEvent(eventName) && isEventWhitelisted("message"))
 }
 
 // addWebhookSessionID injects the operator-facing session id into a webhook
