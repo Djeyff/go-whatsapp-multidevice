@@ -43,7 +43,13 @@ func pairPhoneAfterReadiness(ctx context.Context, session *whatsapp.PairingSessi
 		return "", fmt.Errorf("phone pairing is already in progress or unavailable")
 	}
 	defer session.EndPhonePairing()
-	return pair(ctx)
+	code, err := pair(ctx)
+	if err != nil {
+		session.MarkTerminal(whatsapp.PairingSessionFailed, "pairing_code_request_failed", time.Now())
+		return "", err
+	}
+	session.MarkPhoneCodeIssued()
+	return code, nil
 }
 
 func NewAppService(chatStorageRepo domainChatStorage.IChatStorageRepository, deviceManager *whatsapp.DeviceManager) domainApp.IAppUsecase {
@@ -53,15 +59,16 @@ func NewAppService(chatStorageRepo domainChatStorage.IChatStorageRepository, dev
 	}
 }
 
-func (service *serviceApp) getOrStartPairingSession(instance *whatsapp.DeviceInstance, client *whatsmeow.Client, maxLifetime time.Duration, retryExpired bool) (*whatsapp.PairingSession, error) {
-	session, created := instance.GetOrCreatePairingSessionForLogin(func() *whatsapp.PairingSession {
-		return whatsapp.NewPairingSession(context.Background(), fiberUtils.UUIDv4())
-	}, retryExpired)
+func newPairingSession() *whatsapp.PairingSession {
+	return whatsapp.NewPairingSession(context.Background(), fiberUtils.UUIDv4())
+}
+
+func (service *serviceApp) startPairingSession(instance *whatsapp.DeviceInstance, client *whatsmeow.Client, session *whatsapp.PairingSession, created bool) error {
 	if session == nil {
-		return nil, fmt.Errorf("pairing session is unavailable")
+		return fmt.Errorf("pairing session is unavailable")
 	}
 	if !created {
-		return session, nil
+		return nil
 	}
 
 	if client.IsConnected() {
@@ -73,22 +80,25 @@ func (service *serviceApp) getOrStartPairingSession(instance *whatsapp.DeviceIns
 	if err != nil {
 		reasonClass := classifyQRChannelStartError(err)
 		session.MarkTerminal(whatsapp.PairingSessionFailed, reasonClass, time.Now())
-		whatsapp.NotifySessionEvent(context.Background(), instance, "reconnect_blocked", "attention", reasonClass, "WhatsApp pairing session could not start")
+		whatsapp.NotifySessionEvent(context.Background(), instance, "pairing_failed", "warn", reasonClass, "WhatsApp pairing session could not start")
 		if errors.Is(err, whatsmeow.ErrQRStoreContainsID) {
 			_ = client.Connect()
 			instance.UpdateStateFromClient()
 			if client.IsLoggedIn() {
-				return session, pkgError.ErrAlreadyLoggedIn
+				return pkgError.ErrAlreadyLoggedIn
 			}
-			return session, pkgError.ErrSessionSaved
+			return pkgError.ErrSessionSaved
 		}
-		return session, pkgError.ErrQrChannel
+		return pkgError.ErrQrChannel
 	}
 
 	go func() {
 		whatsapp.ConsumePairingQRChannel(session, events, whatsapp.PairingQRConsumer{
-			MaxLifetime: maxLifetime,
+			MaxLifetime: retenaPairingSessionMaxLifetime,
 			OnLifetimeExpired: func() {
+				if instance.PairingSession() != session {
+					return
+				}
 				client.Disconnect()
 				instance.UpdateStateFromClient()
 			},
@@ -124,12 +134,12 @@ func (service *serviceApp) getOrStartPairingSession(instance *whatsapp.DeviceIns
 
 	if err := client.Connect(); err != nil {
 		session.MarkTerminal(whatsapp.PairingSessionFailed, "connect_failed", time.Now())
-		whatsapp.NotifySessionEvent(context.Background(), instance, "reconnect_blocked", "attention", "connect_failed", "WhatsApp pairing session could not connect")
+		whatsapp.NotifySessionEvent(context.Background(), instance, "pairing_failed", "warn", "connect_failed", "WhatsApp pairing session could not connect")
 		logger.Error("Error when connect to whatsapp", err)
-		return session, pkgError.ErrReconnect
+		return pkgError.ErrReconnect
 	}
 	instance.UpdateStateFromClient()
-	return session, nil
+	return nil
 }
 
 func classifyQRChannelStartError(err error) string {
@@ -183,8 +193,8 @@ func (service *serviceApp) login(ctx context.Context, deviceID string, retryExpi
 		return response, pkgError.ErrAlreadyLoggedIn
 	}
 
-	session, err := service.getOrStartPairingSession(instance, client, retenaPairingSessionMaxLifetime, retryExpired)
-	if err != nil {
+	session, created := instance.GetOrCreatePairingSessionForLogin(newPairingSession, retryExpired)
+	if err := service.startPairingSession(instance, client, session, created); err != nil {
 		return response, err
 	}
 	if err := session.WaitReady(ctx); err != nil {
@@ -209,10 +219,9 @@ func (service *serviceApp) LoginWithCode(ctx context.Context, deviceID string, p
 		return loginCode, pkgError.ErrAlreadyLoggedIn
 	}
 
-	// RET-1102: replace an expired QR session cleanly instead of reusing a dead one.
-	session, err := service.getOrStartPairingSession(instance, client, 0, true)
-	if err != nil {
-		whatsapp.NotifySessionEvent(context.Background(), instance, "reconnect_blocked", "attention", "pairing_code_connect_failed", "WhatsApp pairing-code login could not establish a connection")
+	session, created := instance.GetOrCreatePhonePairingSession(newPairingSession)
+	if err := service.startPairingSession(instance, client, session, created); err != nil {
+		whatsapp.NotifySessionEvent(context.Background(), instance, "pairing_failed", "warn", "pairing_code_connect_failed", "WhatsApp pairing-code login could not establish a connection")
 		return loginCode, err
 	}
 
@@ -224,12 +233,9 @@ func (service *serviceApp) LoginWithCode(ctx context.Context, deviceID string, p
 	})
 	if err != nil {
 		logrus.Warnf("[LOGIN_CODE][%s] phone pairing failed", deviceID)
-		whatsapp.NotifySessionEvent(context.Background(), instance, "reconnect_blocked", "attention", "pairing_code_request_failed", "WhatsApp pairing-code request failed")
+		whatsapp.NotifySessionEvent(context.Background(), instance, "pairing_failed", "warn", "pairing_code_request_failed", "WhatsApp pairing-code request failed")
 		return loginCode, err
 	}
-	// Prevent any QR lifetime timer inherited from an earlier Login call from
-	// disconnecting the socket while the user enters the code on their phone.
-	session.MarkPhoneCodeIssued()
 
 	instance.UpdateStateFromClient()
 	logrus.Infof("[LOGIN_CODE][%s] phone pairing code generated", deviceID)
@@ -380,7 +386,7 @@ func (service *serviceApp) Reconnect(_ context.Context, deviceID string) (err er
 	instance.UpdateStateFromClient()
 	if err != nil {
 		logrus.Errorf("[RECONNECT][%s] Reconnect failed: %v", deviceID, err)
-		whatsapp.NotifySessionEvent(context.Background(), instance, "reconnect_blocked", "attention", "reconnect_failed", "WhatsApp reconnect attempt failed")
+		whatsapp.NotifySessionEvent(context.Background(), instance, "reconnect_attempt_failed", "warn", "reconnect_failed", "WhatsApp reconnect attempt failed")
 	}
 	return err
 }
@@ -388,9 +394,16 @@ func (service *serviceApp) Reconnect(_ context.Context, deviceID string) (err er
 func classifyPairingSessionEvent(snapshot whatsapp.PairingSessionSnapshot) (string, string, string, string, bool) {
 	switch snapshot.State {
 	case whatsapp.PairingSessionExpired:
+		if snapshot.ErrorCode == "phone_code_window_expired" {
+			return "pairing_failed", "warn", snapshot.ErrorCode, "WhatsApp phone pairing code expired", true
+		}
 		return "qr_expired", "attention", snapshot.ErrorCode, "WhatsApp QR login expired before pairing completed", true
 	case whatsapp.PairingSessionFailed:
-		if snapshot.ErrorCode == "client_outdated" {
+		switch snapshot.ErrorCode {
+		case "connect_failed", "pairing_code_request_failed":
+			// The caller already reports these failures with their specific reason.
+			return "", "", "", "", false
+		case "client_outdated":
 			return "reconnect_blocked", "attention", snapshot.ErrorCode, "WhatsApp QR login was blocked because the client is out of date", true
 		}
 		return "qr_invalid", "attention", snapshot.ErrorCode, "WhatsApp QR login returned an invalid or unexpected QR event", true

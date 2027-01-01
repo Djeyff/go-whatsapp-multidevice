@@ -3,7 +3,6 @@ package whatsapp
 import (
 	"context"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -36,8 +35,13 @@ func handler(ctx context.Context, instance *DeviceInstance, rawEvt any) {
 	case *events.AppStateSyncComplete:
 		handleAppStateSyncComplete(ctx, client, evt)
 	case *events.PairSuccess:
+		if session := instance.PairingSession(); session != nil {
+			session.MarkTerminal(PairingSessionPaired, "", time.Now())
+		}
 		instance.ClearPasskeyState()
 		handlePairSuccess(ctx, evt)
+	case *events.PairError:
+		failActivePairing(instance, "pairing_error")
 	case *events.PairPasskeyRequest:
 		handlePairPasskeyRequest(ctx, instance, evt)
 	case *events.PairPasskeyConfirmation:
@@ -45,6 +49,7 @@ func handler(ctx context.Context, instance *DeviceInstance, rawEvt any) {
 	case *events.PairPasskeyError:
 		handlePairPasskeyError(ctx, instance, evt)
 	case *events.LoggedOut:
+		failActivePairing(instance, "logged_out")
 		handleLoggedOut(ctx, instance, chatStorageRepo)
 	case *events.Connected, *events.PushNameSetting:
 		handleConnectionEvents(ctx, client, instance)
@@ -55,8 +60,10 @@ func handler(ctx context.Context, instance *DeviceInstance, rawEvt any) {
 	case *events.ConnectFailure:
 		handleConnectFailure(ctx, instance, evt)
 	case *events.ClientOutdated:
+		failActivePairing(instance, "client_outdated")
 		handleClientOutdated(ctx, instance, client)
 	case *events.TemporaryBan:
+		failActivePairing(instance, "temporary_ban")
 		handleTemporaryBan(ctx, instance, evt)
 	case *events.UndecryptableMessage:
 		logUndecryptableMessage(instance, evt)
@@ -268,13 +275,32 @@ func handleConnectionEvents(_ context.Context, client *whatsmeow.Client, instanc
 	sendConfiguredPresence(context.Background(), client)
 }
 
+func failActivePairing(instance *DeviceInstance, reason string) {
+	if instance == nil {
+		return
+	}
+	if session := instance.PairingSession(); session != nil {
+		if client := instance.GetClient(); client == nil || !client.IsLoggedIn() {
+			session.MarkTerminal(PairingSessionFailed, reason, time.Now())
+		}
+	}
+}
+
 func handleStreamReplaced(ctx context.Context, instance *DeviceInstance) {
+	if instance == nil {
+		return
+	}
+	failActivePairing(instance, "stream_replaced")
+	if client := instance.GetClient(); client != nil {
+		client.Disconnect()
+	}
+	instance.SetState(domainDevice.DeviceStateDisconnected)
 	NotifySessionEventSync(ctx, instance, "stream_replaced", "attention", "whatsapp_stream_replaced", "WhatsApp stream was replaced by another client")
-	os.Exit(0)
 }
 
 func handleTransientDisconnect(ctx context.Context, instance *DeviceInstance) {
 	if instance != nil {
+		failActivePairing(instance, "disconnected")
 		defaultReconnectBackfill.RecordDisconnect(instance.ID())
 	}
 	notifySessionEvent(ctx, instance, "disconnect", "info", "whatsapp_transient_disconnect", "WhatsApp websocket disconnected and may reconnect automatically")
@@ -285,6 +311,7 @@ func handleConnectFailure(ctx context.Context, instance *DeviceInstance, evt *ev
 		return
 	}
 	reasonClass := fmt.Sprintf("connect_failure_%s", evt.Reason.NumberString())
+	failActivePairing(instance, reasonClass)
 	switch evt.Reason {
 	case events.ConnectFailureTempBanned, events.ConnectFailureUnknownLogout:
 		notifySessionEvent(ctx, instance, "ban_suspected", "critical", reasonClass, "WhatsApp returned an explicit ban-like connection failure")

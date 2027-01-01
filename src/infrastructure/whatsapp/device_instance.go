@@ -166,11 +166,23 @@ func (d *DeviceInstance) ResetClient() {
 }
 
 func (d *DeviceInstance) GetOrCreatePairingSession(factory func() *PairingSession) (*PairingSession, bool) {
+	return d.getOrCreatePairingSession(factory, false)
+}
+
+func (d *DeviceInstance) GetOrCreatePhonePairingSession(factory func() *PairingSession) (*PairingSession, bool) {
+	return d.getOrCreatePairingSession(factory, true)
+}
+
+func (d *DeviceInstance) getOrCreatePairingSession(factory func() *PairingSession, requireConnection bool) (*PairingSession, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.pairingSession != nil && !d.pairingSession.CanReplace() {
-		return d.pairingSession, false
+	if current := d.pairingSession; current != nil && !current.CanReplace() {
+		snapshot := current.Snapshot()
+		if !requireConnection || snapshot.State == PairingSessionStarting || (d.client != nil && d.client.IsConnected()) {
+			return current, false
+		}
+		current.MarkTerminal(PairingSessionCanceled, "socket_disconnected", time.Now())
 	}
 	if factory == nil {
 		return nil, false

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -57,6 +58,16 @@ func newRecoveryTestApp(t *testing.T, rec *levelRecorder, panicWith any) *fiber.
 	})
 
 	return app
+}
+
+func TestRecovery_WrappedDeadlineExceeded(t *testing.T) {
+	app := newRecoveryTestApp(t, &levelRecorder{}, fmt.Errorf("request: %w", context.DeadlineExceeded))
+	resp, err := app.Test(httptest.NewRequest("GET", "/boom", nil), -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	assert.Equal(t, fiber.StatusGatewayTimeout, resp.StatusCode)
 }
 
 func TestRecovery_RateLimitedErrorResponds429WithRetryAfter(t *testing.T) {

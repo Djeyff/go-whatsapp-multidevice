@@ -55,6 +55,17 @@ func TestPairPhoneAfterReadinessStopsOnTerminalFailure(t *testing.T) {
 	}
 }
 
+func TestPhoneProviderFailureAllowsReplacement(t *testing.T) {
+	session := whatsapp.NewPairingSession(t.Context(), "phone")
+	session.PublishQR("qr", time.Now(), time.Minute)
+	_, err := pairPhoneAfterReadiness(t.Context(), session, func(context.Context) (string, error) {
+		return "", context.DeadlineExceeded
+	})
+	if err != context.DeadlineExceeded || !session.CanReplace() || session.IsPhoneCodeIssued() {
+		t.Fatalf("provider failure left an active phone session: %+v, err=%v", session.Snapshot(), err)
+	}
+}
+
 func TestPairPhoneAfterReadinessIsSingleFlight(t *testing.T) {
 	session := whatsapp.NewPairingSession(context.Background(), "pairing-session-1")
 	session.PublishQR("qr-image", time.Now(), 60*time.Second)
