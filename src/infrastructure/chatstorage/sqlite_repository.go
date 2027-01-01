@@ -1483,6 +1483,29 @@ func (r *SQLiteRepository) CreateMessage(ctx context.Context, evt *events.Messag
 		return nil
 	}
 
+	// Handle revokes before the global client fallback: only an explicit device may delete messages.
+	protocolMessage := utils.UnwrapMessage(evt.Message).GetProtocolMessage()
+	if protocolMessage != nil && protocolMessage.GetType() == waE2E.ProtocolMessage_REVOKE {
+		targetID := protocolMessage.GetKey().GetID()
+		if targetID == "" {
+			return nil
+		}
+		inst, ok := whatsapp.DeviceFromContext(ctx)
+		revokeDeviceID := ""
+		if ok && inst != nil {
+			revokeDeviceID = strings.TrimSpace(inst.JID())
+			if revokeDeviceID == "" {
+				revokeDeviceID = strings.TrimSpace(inst.ID())
+			}
+		}
+		if revokeDeviceID == "" {
+			logrus.Warnf("Skipping revoke for message %s: missing device identity", targetID)
+			return nil
+		}
+		chatJID := whatsapp.NormalizeJIDFromLID(ctx, evt.Info.Chat, inst.GetClient())
+		return r.DeleteMessageByDevice(revokeDeviceID, targetID, chatJID.String())
+	}
+
 	// Get WhatsApp client for LID resolution (device-scoped if present in context)
 	client := whatsapp.ClientFromContext(ctx)
 	deviceID := ""

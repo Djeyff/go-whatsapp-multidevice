@@ -100,35 +100,33 @@ func handler(ctx context.Context, instance *DeviceInstance, rawEvt any) {
 func handleDeleteForMe(ctx context.Context, evt *events.DeleteForMe, chatStorageRepo domainChatStorage.IChatStorageRepository, deviceID string, client *whatsmeow.Client) {
 	log.Infof("Deleted message %s for %s", evt.MessageID, evt.SenderJID.String())
 
-	// Find the message to get its chat JID
-	message, err := chatStorageRepo.GetMessageByID(evt.MessageID)
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID == "" {
+		deviceID = resolveMessageDeviceID(ctx, client)
+	}
+	if deviceID == "" {
+		log.Warnf("Skipping DeleteForMe for message %s: missing device identity", evt.MessageID)
+		return
+	}
+
+	message, err := chatStorageRepo.GetMessageByIDAndDevice(deviceID, evt.MessageID)
 	if err != nil {
 		log.Errorf("Failed to find message %s for deletion: %v", evt.MessageID, err)
-		return
+		message = nil
+	} else if message != nil {
+		if err := chatStorageRepo.DeleteMessageByDevice(deviceID, evt.MessageID, message.ChatJID); err != nil {
+			log.Errorf("Failed to delete message %s from database: %v", evt.MessageID, err)
+		}
 	}
 
-	if message == nil {
-		log.Warnf("Message %s not found in database, skipping deletion", evt.MessageID)
-		return
-	}
-
-	// Delete the message from database
-	if err := chatStorageRepo.DeleteMessage(evt.MessageID, message.ChatJID); err != nil {
-		log.Errorf("Failed to delete message %s from database: %v", evt.MessageID, err)
-	} else {
-		log.Infof("Successfully deleted message %s from database", evt.MessageID)
-	}
-
-	// Send webhook notification for delete event
-	if len(config.WhatsappWebhook) > 0 {
-		go func(c *whatsmeow.Client) {
-			webhookCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := forwardDeleteToWebhook(webhookCtx, evt, message, deviceID, c); err != nil {
-				log.Errorf("Failed to forward delete event to webhook: %v", err)
-			}
-		}(client)
-	}
+	// The event is authoritative even when the original is outside local history.
+	dispatchWebhookAsync(func() {
+		webhookCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := forwardDeleteToWebhook(webhookCtx, evt, message, deviceID, client); err != nil {
+			log.Errorf("Failed to forward delete event to webhook: %v", err)
+		}
+	})
 }
 
 func resolvePresenceOnConnect() (types.Presence, bool) {
