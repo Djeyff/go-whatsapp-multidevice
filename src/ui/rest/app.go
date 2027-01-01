@@ -24,6 +24,7 @@ func InitRestApp(app fiber.Router, service domainApp.IAppUsecase) App {
 	app.Post("/app/passkey/response", rest.PasskeyResponse)
 	app.Post("/app/passkey/confirm", rest.PasskeyConfirm)
 	app.Get("/app/logout", rest.Logout)
+	app.Post("/app/logout", rest.Logout)
 	app.Get("/app/reconnect", rest.Reconnect)
 	app.Get("/app/devices", rest.Devices)
 	app.Get("/app/status", rest.ConnectionStatus)

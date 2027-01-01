@@ -92,6 +92,12 @@ func (s *serviceDevice) RemoveDevice(_ context.Context, deviceID string) error {
 	if s.manager == nil {
 		return fmt.Errorf("device manager not initialized")
 	}
+	if inst, ok := s.manager.GetDevice(deviceID); ok && inst != nil {
+		if client := inst.GetClient(); client != nil {
+			client.Disconnect()
+		}
+		inst.ResetClient()
+	}
 	s.manager.RemoveDevice(deviceID)
 	return nil
 }
@@ -152,7 +158,7 @@ func (s *serviceDevice) ReconnectDevice(_ context.Context, deviceID string) erro
 
 		client.Disconnect()
 		if err := client.Connect(); err != nil {
-			whatsapp.NotifySessionEvent(context.Background(), inst, "reconnect_blocked", "attention", "device_reconnect_failed", "WhatsApp device reconnect attempt failed")
+			whatsapp.NotifySessionEvent(context.Background(), inst, "reconnect_attempt_failed", "warn", "device_reconnect_failed", "WhatsApp device reconnect attempt failed")
 			return err
 		}
 		return nil
@@ -270,12 +276,8 @@ func (s *serviceDevice) GetStatus(_ context.Context, deviceID string) (bool, boo
 	}
 	if inst, ok := s.manager.GetDevice(deviceID); ok {
 		client := inst.GetClient()
-		if client == nil {
-			return false, inst.State() == domainDevice.DeviceStateLoggedOut, nil
-		}
-
-		if client.Store == nil || client.Store.ID == nil {
-			return false, inst.State() == domainDevice.DeviceStateLoggedOut, nil
+		if client == nil || client.Store == nil || client.Store.ID == nil {
+			return false, false, nil
 		}
 
 		// Update state snapshot based on live client flags

@@ -41,12 +41,12 @@ func ConsumePairingQRChannel(session *PairingSession, events <-chan whatsmeow.QR
 		var ok bool
 		select {
 		case <-lifetimeExpired:
-			if session.IsPhoneCodeIssued() {
-				lifetimeExpired = nil
-				continue
+			if expirePairingSession(session, consumer, now()) {
+				return
 			}
-			expirePairingSession(session, consumer, now())
-			return
+			lifetimeExpired = nil
+			lifetimeDeadline = time.Time{}
+			continue
 		case <-session.Context().Done():
 			return
 		case event, ok = <-events:
@@ -58,9 +58,12 @@ func ConsumePairingQRChannel(session *PairingSession, events <-chan whatsmeow.QR
 			}
 		}
 		eventAt := now()
-		if !lifetimeDeadline.IsZero() && !session.IsPhoneCodeIssued() && !eventAt.Before(lifetimeDeadline) {
-			expirePairingSession(session, consumer, eventAt)
-			return
+		if !lifetimeDeadline.IsZero() && !eventAt.Before(lifetimeDeadline) {
+			if expirePairingSession(session, consumer, eventAt) {
+				return
+			}
+			lifetimeExpired = nil
+			lifetimeDeadline = time.Time{}
 		}
 
 		switch event.Event {
@@ -82,12 +85,8 @@ func ConsumePairingQRChannel(session *PairingSession, events <-chan whatsmeow.QR
 			session.MarkTerminal(PairingSessionPaired, "", now())
 			return
 		case whatsmeow.QRChannelTimeout.Event:
-			if session.IsPhoneCodeIssued() {
-				// Keep the socket alive while waiting for the user to finish
-				// entering the 8-digit phone pairing code on their phone.
-				return
-			}
-			session.MarkTerminal(PairingSessionExpired, "qr_window_expired", now())
+			// Pending and issued phone codes have their own completion path and deadline.
+			session.tryExpireQR(now())
 			return
 		case whatsmeow.QRChannelClientOutdated.Event:
 			session.MarkTerminal(PairingSessionFailed, "client_outdated", now())
@@ -110,11 +109,12 @@ func ConsumePairingQRChannel(session *PairingSession, events <-chan whatsmeow.QR
 	}
 }
 
-func expirePairingSession(session *PairingSession, consumer PairingQRConsumer, terminalAt time.Time) {
-	_, transitioned := session.TryMarkTerminal(PairingSessionExpired, "qr_window_expired", terminalAt)
+func expirePairingSession(session *PairingSession, consumer PairingQRConsumer, terminalAt time.Time) bool {
+	transitioned := session.tryExpireQR(terminalAt)
 	if transitioned && consumer.OnLifetimeExpired != nil {
 		consumer.OnLifetimeExpired()
 	}
+	return transitioned
 }
 
 type PairingSessionState string
@@ -154,19 +154,39 @@ type PairingSession struct {
 	errorCode            string
 	terminalAt           time.Time
 	phonePairingInFlight bool
-	phoneCodeIssued      bool
+	phoneCodeTimer       *time.Timer
 }
 
 func (s *PairingSession) MarkPhoneCodeIssued() {
+	s.markPhoneCodeIssued(180 * time.Second)
+}
+
+func (s *PairingSession) markPhoneCodeIssued(ttl time.Duration) {
 	s.mu.Lock()
-	s.phoneCodeIssued = true
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	if isTerminalPairingSessionState(s.state) {
+		return
+	}
+	if s.phoneCodeTimer != nil {
+		s.phoneCodeTimer.Stop()
+	}
+	// The QR consumer can exit before PairPhone returns. Bound the phone
+	// window independently, starting when the provider issues the code.
+	var timer *time.Timer
+	timer = time.AfterFunc(ttl, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.phoneCodeTimer == timer {
+			s.markTerminalLocked(PairingSessionExpired, "phone_code_window_expired", time.Now())
+		}
+	})
+	s.phoneCodeTimer = timer
 }
 
 func (s *PairingSession) IsPhoneCodeIssued() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.phoneCodeIssued
+	return s.phoneCodeTimer != nil
 }
 
 func (s *PairingSession) BeginPhonePairing() bool {
@@ -174,6 +194,10 @@ func (s *PairingSession) BeginPhonePairing() bool {
 	defer s.mu.Unlock()
 	if s.phonePairingInFlight || isTerminalPairingSessionState(s.state) {
 		return false
+	}
+	if s.phoneCodeTimer != nil {
+		s.phoneCodeTimer.Stop()
+		s.phoneCodeTimer = nil
 	}
 	s.phonePairingInFlight = true
 	return true
@@ -259,6 +283,23 @@ func (s *PairingSession) MarkTerminal(state PairingSessionState, errorCode strin
 }
 
 func (s *PairingSession) TryMarkTerminal(state PairingSessionState, errorCode string, terminalAt time.Time) (PairingSessionSnapshot, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.markTerminalLocked(state, errorCode, terminalAt)
+}
+
+// Check the intent and expire under the same lock as BeginPhonePairing.
+func (s *PairingSession) tryExpireQR(at time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.phonePairingInFlight || s.phoneCodeTimer != nil {
+		return false
+	}
+	_, transitioned := s.markTerminalLocked(PairingSessionExpired, "qr_window_expired", at)
+	return transitioned
+}
+
+func (s *PairingSession) markTerminalLocked(state PairingSessionState, errorCode string, terminalAt time.Time) (PairingSessionSnapshot, bool) {
 	if !isTerminalPairingSessionState(state) {
 		state = PairingSessionFailed
 		if errorCode == "" {
@@ -266,16 +307,18 @@ func (s *PairingSession) TryMarkTerminal(state PairingSessionState, errorCode st
 		}
 	}
 
-	s.mu.Lock()
 	transitioned := false
 	if !isTerminalPairingSessionState(s.state) {
 		s.state = state
 		s.errorCode = errorCode
 		s.terminalAt = terminalAt
+		if s.phoneCodeTimer != nil {
+			s.phoneCodeTimer.Stop()
+			s.phoneCodeTimer = nil
+		}
 		transitioned = true
 	}
 	snapshot := s.snapshotLocked()
-	s.mu.Unlock()
 
 	s.readyOnce.Do(func() { close(s.ready) })
 	s.cancel()

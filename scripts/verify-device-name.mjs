@@ -25,8 +25,8 @@ assert.match(linked, /genericLinkedDeviceOsChrome/, 'Chrome APP_OS must be ignor
 assert.match(rootCmd, /config\.ApplyLinkedDeviceOsOverride\(envOs\)/, 'APP_OS must go through the Chrome/GOWA ignore helper');
 assert.match(initWa, /config\.LinkedDeviceDisplayName\(\)/, 'QR login must publish the Retena product linked-device name');
 assert.match(deviceManager, /config\.LinkedDeviceDisplayName\(\)/, 'device manager must publish the Retena product linked-device name');
-assert.match(app, /config\.LinkedDeviceDisplayName\(\)/, 'phone-code pairing must show the Retena product linked-device name');
-assert.doesNotMatch(app, /Chrome \(Linux\)/, 'phone-code pairing must not show Chrome (Linux)');
+assert.match(app, /whatsmeow\.PairClientChrome,\s*config\.PairingClientDisplayName\(\)/, 'phone-code pairing must pass WhatsApp-required PairClientChrome + PairingClientDisplayName()');
+assert.match(linked, /func PairingClientDisplayName\(\) string\s*\{\s*return "Chrome \(Linux\)"/, 'PairingClientDisplayName must stay protocol-valid Browser (OS)');
 assert.doesNotMatch(initWa, /fmt\.Sprintf\("%s %s", config\.AppOs, config\.AppVersion\)/, 'QR login must not concatenate APP_OS + GOWA AppVersion');
 assert.doesNotMatch(deviceManager, /fmt\.Sprintf\("%s %s", config\.AppOs, config\.AppVersion\)/, 'device manager must not concatenate APP_OS + GOWA AppVersion');
 

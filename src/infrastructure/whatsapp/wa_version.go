@@ -257,13 +257,15 @@ func handleClientOutdated(ctx context.Context, instance *DeviceInstance, client 
 	logrus.Errorf("[wa-version] client_outdated_405 device=%s advertised_before=%s advertised_now=%s client_present=%t reconnected=%t reconnect_err=%v",
 		deviceLabel, before, now.String(), client != nil, reconnected, reconnectErr)
 	outcome := "the next reconnect uses it"
+	severity := "critical"
 	switch {
 	case reconnected && reconnectErr != nil:
 		outcome = "the immediate reconnect failed, the 5-minute reconnect loop retries with it"
 	case reconnected:
 		outcome = "the device was reconnected with it right away"
+		severity = "warn"
 	}
-	notifySessionEvent(ctx, instance, "client_outdated", "critical", "connect_failure_client_outdated",
+	notifySessionEvent(ctx, instance, "client_outdated", severity, "connect_failure_client_outdated",
 		fmt.Sprintf("WhatsApp rejected the client version (%s); the advertised version is now %s and %s",
 			before, now.String(), outcome))
 }

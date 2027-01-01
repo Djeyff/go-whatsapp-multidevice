@@ -31,7 +31,20 @@ func TestValidateLoginWithCode(t *testing.T) {
 		{
 			name:    "Phone with 0",
 			args:    args{phoneNumber: "081234567890"},
-			wantErr: false,
+			wantErr: true,
+		},
+		{
+			name:    "Too short",
+			args:    args{phoneNumber: "+123456"},
+			wantErr: true,
+		},
+		{
+			name: "Minimum length",
+			args: args{phoneNumber: "1234567"},
+		},
+		{
+			name: "Maximum length",
+			args: args{phoneNumber: "+123456789012345"},
 		},
 		{
 			name:    "Phone contains alphabet",
